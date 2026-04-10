@@ -107,10 +107,10 @@ where
     /// Retrieves the primary and secondary values from the cell
     pub fn get(&self) -> Result<(P, Option<S>)> {
         let mut value = self.inner.value.lock();
-        if value.closed {
-            return Err(Error::ChannelClosed);
-        }
         loop {
+            if value.closed {
+                return Err(Error::ChannelClosed);
+            }
             if let Some(primary) = value.primary.take() {
                 return Ok((primary, value.second.take()));
             }
@@ -122,10 +122,10 @@ where
     /// Retrieves the primary and secondary values from the cell with the given timeout
     pub fn get_timeout(&self, timeout: Duration) -> Result<(P, Option<S>)> {
         let mut value = self.inner.value.lock();
-        if value.closed {
-            return Err(Error::ChannelClosed);
-        }
         loop {
+            if value.closed {
+                return Err(Error::ChannelClosed);
+            }
             if let Some(primary) = value.primary.take() {
                 return Ok((primary, value.second.take()));
             }
