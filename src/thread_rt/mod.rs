@@ -84,8 +84,7 @@ pub fn get_for_current() -> Result<Params> {
 }
 
 /// Read effective parameters for a Linux TID (zero means the current thread).
-/// The affinity and scheduler reads are not atomic. On non-GNU Linux, querying
-/// another thread by TID requires util-linux chrt.
+/// The affinity and scheduler reads are not atomic.
 pub fn get(tid: libc::c_int) -> Result<Params> {
     os::get(tid)
 }
@@ -134,6 +133,28 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn explicit_tid() {
+        use std::sync::mpsc::channel;
+        let (send_tid, recv_tid) = channel();
+        let (resume, wait) = channel();
+        let child = std::thread::spawn(move || {
+            let tid = unsafe { libc::gettid() };
+            send_tid.send(tid).unwrap();
+            wait.recv().unwrap();
+            get_for_current().unwrap()
+        });
+        let tid = recv_tid.recv().unwrap();
+        let before = get(tid).unwrap();
+        assert_eq!(before.priority(), Some(0));
+        apply(tid, &Params::new().with_priority(Some(0))).unwrap();
+        let after = get(tid).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(after, child.join().unwrap());
+        assert_eq!(after.scheduling(), Scheduling::Other);
+        assert_eq!(after.cpu_ids(), before.cpu_ids());
     }
 
     #[test]

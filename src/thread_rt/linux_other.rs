@@ -1,22 +1,6 @@
 pub use super::linux::{apply, get};
 use super::Scheduling;
 use crate::{Error, Result};
-use std::process::Command;
-
-struct ChrtSchedArgument(&'static str);
-
-impl From<Scheduling> for ChrtSchedArgument {
-    fn from(value: Scheduling) -> Self {
-        match value {
-            Scheduling::RoundRobin => ChrtSchedArgument("--rr"),
-            Scheduling::FIFO => ChrtSchedArgument("--fifo"),
-            Scheduling::Idle => ChrtSchedArgument("--idle"),
-            Scheduling::Batch => ChrtSchedArgument("--batch"),
-            Scheduling::DeadLine => ChrtSchedArgument("--deadline"),
-            Scheduling::Other => ChrtSchedArgument("--other"),
-        }
-    }
-}
 
 pub(super) fn scheduler(tid: libc::c_int) -> Result<(Scheduling, i32)> {
     if tid == 0 {
@@ -30,34 +14,18 @@ pub(super) fn scheduler(tid: libc::c_int) -> Result<(Scheduling, i32)> {
         return Ok((policy.try_into()?, param.sched_priority));
     }
     // A kernel TID is not a pthread_t. musl's sched_get* wrappers return ENOSYS.
-    let output = Command::new("chrt")
-        .env("LC_ALL", "C")
-        .arg("-p")
-        .arg(tid.to_string())
-        .output()?;
-    if !output.status.success() {
-        return Err(Error::Failed(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
+    // Linux struct sched_param is a single int; musl's POSIX type has extra fields.
+    let mut priority: libc::c_int = 0;
+    let policy = unsafe { libc::syscall(libc::SYS_sched_getscheduler, tid) };
+    if policy == -1 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut fields = text
-        .lines()
-        .filter_map(|line| line.rsplit_once(": ").map(|(_, v)| v));
-    let policy = match fields.next() {
-        Some("SCHED_OTHER") => Scheduling::Other,
-        Some("SCHED_BATCH") => Scheduling::Batch,
-        Some("SCHED_IDLE") => Scheduling::Idle,
-        Some("SCHED_FIFO") => Scheduling::FIFO,
-        Some("SCHED_RR") => Scheduling::RoundRobin,
-        Some("SCHED_DEADLINE") => Scheduling::DeadLine,
-        _ => return Err(Error::InvalidData(text.to_string())),
-    };
-    let priority = fields
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| Error::InvalidData(text.to_string()))?;
-    Ok((policy, priority))
+    // SAFETY: the kernel writes one int to a live, aligned output parameter.
+    if unsafe { libc::syscall(libc::SYS_sched_getparam, tid, &raw mut priority) } == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let policy = libc::c_int::try_from(policy).map_err(|e| Error::InvalidData(e.to_string()))?;
+    Ok((policy.try_into()?, priority))
 }
 
 pub(super) fn set_scheduler(tid: libc::c_int, policy: Scheduling, priority: i32) -> Result<()> {
@@ -73,15 +41,19 @@ pub(super) fn set_scheduler(tid: libc::c_int, policy: Scheduling, priority: i32)
         }
         return Ok(());
     }
-    let output = Command::new("chrt")
-        .arg(ChrtSchedArgument::from(policy).0)
-        .arg("-p")
-        .arg(priority.to_string())
-        .arg(tid.to_string())
-        .output()?;
-    if !output.status.success() {
+    let policy = libc::c_int::from(policy);
+    // SAFETY: the Linux scheduler reads a single int from this pointer.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_sched_setscheduler,
+            tid,
+            policy,
+            &raw const priority,
+        )
+    } == -1
+    {
         return Err(Error::RTSchedSetScheduler(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
+            std::io::Error::last_os_error().to_string(),
         ));
     }
     Ok(())
