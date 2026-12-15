@@ -1,7 +1,7 @@
 use super::Params;
 use crate::{Error, Result};
 
-pub fn apply_for_current(_params: &Params) -> Result<()> {
+pub fn get(_tid: libc::c_int) -> Result<Params> {
     Err(Error::Unimplemented)
 }
 

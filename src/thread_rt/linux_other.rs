@@ -1,6 +1,7 @@
-use super::{Params, Scheduling};
+pub use super::linux::{apply, get};
+use super::Scheduling;
 use crate::{Error, Result};
-use std::process::Stdio;
+use std::process::Command;
 
 struct ChrtSchedArgument(&'static str);
 
@@ -17,64 +18,71 @@ impl From<Scheduling> for ChrtSchedArgument {
     }
 }
 
-pub fn apply_for_current(params: &Params) -> Result<()> {
-    let tid = unsafe { i32::try_from(libc::syscall(libc::SYS_gettid)) }
-        .map_err(|e| Error::Failed(e.to_string()))?;
-    apply(tid, params)
+pub(super) fn scheduler(tid: libc::c_int) -> Result<(Scheduling, i32)> {
+    if tid == 0 {
+        let mut policy = 0;
+        let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+        let rc =
+            unsafe { libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) };
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc).into());
+        }
+        return Ok((policy.try_into()?, param.sched_priority));
+    }
+    // A kernel TID is not a pthread_t. musl's sched_get* wrappers return ENOSYS.
+    let output = Command::new("chrt")
+        .env("LC_ALL", "C")
+        .arg("-p")
+        .arg(tid.to_string())
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::Failed(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fields = text
+        .lines()
+        .filter_map(|line| line.rsplit_once(": ").map(|(_, v)| v));
+    let policy = match fields.next() {
+        Some("SCHED_OTHER") => Scheduling::Other,
+        Some("SCHED_BATCH") => Scheduling::Batch,
+        Some("SCHED_IDLE") => Scheduling::Idle,
+        Some("SCHED_FIFO") => Scheduling::FIFO,
+        Some("SCHED_RR") => Scheduling::RoundRobin,
+        Some("SCHED_DEADLINE") => Scheduling::DeadLine,
+        _ => return Err(Error::InvalidData(text.to_string())),
+    };
+    let priority = fields
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| Error::InvalidData(text.to_string()))?;
+    Ok((policy, priority))
 }
 
-pub fn apply(tid: libc::c_int, params: &Params) -> Result<()> {
-    let user_id = unsafe { libc::getuid() };
-    if !params.cpu_ids.is_empty() {
-        if user_id != 0 {
-            return Err(Error::AccessDenied);
+pub(super) fn set_scheduler(tid: libc::c_int, policy: Scheduling, priority: i32) -> Result<()> {
+    if tid == 0 {
+        let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+        param.sched_priority = priority;
+        let rc =
+            unsafe { libc::pthread_setschedparam(libc::pthread_self(), policy.into(), &param) };
+        if rc != 0 {
+            return Err(Error::RTSchedSetScheduler(
+                std::io::Error::from_raw_os_error(rc).to_string(),
+            ));
         }
-        let result = std::process::Command::new("taskset")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .arg("-cp")
-            .arg(
-                &params
-                    .cpu_ids
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )
-            .arg(tid.to_string())
-            .status()
-            .map_err(|e| Error::RTSchedSetAffinity(e.to_string()))?;
-        if !result.success() {
-            return Err(Error::RTSchedSetAffinity(format!(
-                "taskset exit code {}",
-                result.code().unwrap_or(-1)
-            )));
-        }
+        return Ok(());
     }
-    if let Some(priority) = params.priority {
-        if user_id != 0 {
-            return Err(Error::AccessDenied);
-        }
-        let sched = if priority == 0 {
-            Scheduling::Other
-        } else {
-            params.scheduling
-        };
-        let result = std::process::Command::new("chrt")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .arg(ChrtSchedArgument::from(sched).0)
-            .arg("-p")
-            .arg(priority.to_string())
-            .arg(tid.to_string())
-            .status()
-            .map_err(|e| Error::RTSchedSetScheduler(e.to_string()))?;
-        if !result.success() {
-            return Err(Error::RTSchedSetScheduler(format!(
-                "chrt exit code {}",
-                result.code().unwrap_or(-1)
-            )));
-        }
+    let output = Command::new("chrt")
+        .arg(ChrtSchedArgument::from(policy).0)
+        .arg("-p")
+        .arg(priority.to_string())
+        .arg(tid.to_string())
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::RTSchedSetScheduler(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
     }
     Ok(())
 }

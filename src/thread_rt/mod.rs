@@ -75,10 +75,25 @@ pub enum Scheduling {
     Other,
 }
 
+#[cfg(target_os = "linux")]
+mod linux;
+
+/// Read the current thread's effective affinity, scheduling policy and priority.
+pub fn get_for_current() -> Result<Params> {
+    get(0)
+}
+
+/// Read effective parameters for a Linux TID (zero means the current thread).
+/// The affinity and scheduler reads are not atomic. On non-GNU Linux, querying
+/// another thread by TID requires util-linux chrt.
+pub fn get(tid: libc::c_int) -> Result<Params> {
+    os::get(tid)
+}
+
 /// Apply the thread scheduler and CPU affinity parameters for the current thread
 #[inline]
 pub fn apply_for_current(params: &Params) -> Result<()> {
-    os::apply_for_current(params)
+    apply(0, params)
 }
 
 /// Apply the thread scheduler and CPU affinity parameters for a given thread. heap preallocation
@@ -100,4 +115,32 @@ pub fn apply(tid: libc::c_int, params: &Params) -> Result<()> {
 #[inline]
 pub fn preallocate_heap(size: usize) -> Result<()> {
     os::prealloc_heap(size)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_affinity() {
+        std::thread::spawn(|| {
+            let before = get_for_current().unwrap();
+            let cpu = before.cpu_ids()[0];
+            apply_for_current(&Params::new().with_cpu_ids(&[cpu])).unwrap();
+            let after = get(0).unwrap();
+            assert_eq!(after.cpu_ids(), &[cpu]);
+            assert_eq!(before.priority(), after.priority());
+            assert_eq!(before.scheduling(), after.scheduling());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn invalid_cpu() {
+        assert!(matches!(
+            apply_for_current(&Params::new().with_cpu_ids(&[usize::MAX])),
+            Err(crate::Error::InvalidData(_))
+        ));
+    }
 }
